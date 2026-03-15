@@ -1,0 +1,387 @@
+// Package replication manages chunk replication, repair, and consistency for AtlasStore.
+package replication
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log/slog"
+	"math/rand"
+	"net/http"
+	"sync"
+	"time"
+
+	"github.com/atlasstore/atlasstore/internal/jobs"
+	"github.com/atlasstore/atlasstore/internal/metadata"
+)
+
+// Config controls replication behavior.
+type Config struct {
+	ReplicaCount     int           // Desired number of replicas per chunk
+	RepairInterval   time.Duration // How often to scan for under-replicated chunks
+	HeartbeatTimeout time.Duration // How long before a node is marked suspect/dead
+	VerifyInterval   time.Duration // How often to verify chunk checksums
+}
+
+// DefaultConfig returns sensible defaults.
+func DefaultConfig() Config {
+	return Config{
+		ReplicaCount:     3,
+		RepairInterval:   30 * time.Second,
+		HeartbeatTimeout: 15 * time.Second,
+		VerifyInterval:   5 * time.Minute,
+	}
+}
+
+// Manager orchestrates replication operations.
+type Manager struct {
+	config   Config
+	store    metadata.Store
+	queue    *jobs.Queue
+	logger   *slog.Logger
+	mu       sync.RWMutex
+	cancel   context.CancelFunc
+	wg       sync.WaitGroup
+}
+
+// NewManager creates a replication manager.
+func NewManager(config Config, store metadata.Store, queue *jobs.Queue, logger *slog.Logger) *Manager {
+	return &Manager{
+		config: config,
+		store:  store,
+		queue:  queue,
+		logger: logger,
+	}
+}
+
+// Start begins the replication manager's background loops.
+func (m *Manager) Start(ctx context.Context) {
+	ctx, m.cancel = context.WithCancel(ctx)
+
+	// Register job handlers
+	m.queue.RegisterHandler(jobs.JobTypeReplicate, m.handleReplicate)
+	m.queue.RegisterHandler(jobs.JobTypeRepair, m.handleRepair)
+	m.queue.RegisterHandler(jobs.JobTypeVerify, m.handleVerify)
+
+	// Start background loops
+	m.wg.Add(2)
+	go m.repairLoop(ctx)
+	go m.heartbeatLoop(ctx)
+
+	m.logger.Info("replication manager started",
+		"replica_count", m.config.ReplicaCount,
+		"repair_interval", m.config.RepairInterval.String())
+}
+
+// Stop shuts down the replication manager.
+func (m *Manager) Stop() {
+	if m.cancel != nil {
+		m.cancel()
+	}
+	m.wg.Wait()
+}
+
+// repairLoop periodically scans for under-replicated chunks and submits repair jobs.
+func (m *Manager) repairLoop(ctx context.Context) {
+	defer m.wg.Done()
+	ticker := time.NewTicker(m.config.RepairInterval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			m.scanAndRepair(ctx)
+		}
+	}
+}
+
+func (m *Manager) scanAndRepair(ctx context.Context) {
+	chunks, err := m.store.GetUnderReplicatedChunks(ctx, m.config.ReplicaCount)
+	if err != nil {
+		m.logger.Error("failed to get under-replicated chunks", "error", err)
+		return
+	}
+
+	if len(chunks) > 0 {
+		m.logger.Info("found under-replicated chunks", "count", len(chunks))
+	}
+
+	for _, chunk := range chunks {
+		payload, _ := json.Marshal(jobs.RepairPayload{
+			ChunkID:      chunk.ID,
+			DesiredCount: m.config.ReplicaCount,
+			CurrentNodes: chunk.NodeIDs,
+		})
+
+		job := &jobs.Job{
+			ID:             fmt.Sprintf("repair-%s-%d", chunk.ID, time.Now().UnixNano()),
+			Type:           jobs.JobTypeRepair,
+			Payload:        payload,
+			IdempotencyKey: fmt.Sprintf("repair-%s", chunk.ID),
+		}
+
+		if err := m.queue.Submit(job); err != nil {
+			// May already be queued due to idempotency
+			m.logger.Debug("could not submit repair job", "chunk_id", chunk.ID, "error", err)
+		}
+	}
+}
+
+// heartbeatLoop monitors node health and marks nodes as suspect/dead.
+func (m *Manager) heartbeatLoop(ctx context.Context) {
+	defer m.wg.Done()
+	ticker := time.NewTicker(m.config.HeartbeatTimeout / 2)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			m.checkNodeHealth(ctx)
+		}
+	}
+}
+
+func (m *Manager) checkNodeHealth(ctx context.Context) {
+	nodes, err := m.store.ListNodes(ctx)
+	if err != nil {
+		m.logger.Error("failed to list nodes", "error", err)
+		return
+	}
+
+	for _, node := range nodes {
+		if node.Status == "dead" {
+			continue
+		}
+
+		elapsed := time.Since(node.LastSeen)
+		if elapsed > m.config.HeartbeatTimeout*2 {
+			if node.Status != "dead" {
+				m.logger.Warn("marking node as dead", "node_id", node.ID, "last_seen", elapsed.String())
+				node.Status = "dead"
+				m.store.UpdateNode(ctx, node)
+			}
+		} else if elapsed > m.config.HeartbeatTimeout {
+			if node.Status != "suspect" {
+				m.logger.Warn("marking node as suspect", "node_id", node.ID, "last_seen", elapsed.String())
+				node.Status = "suspect"
+				m.store.UpdateNode(ctx, node)
+			}
+		}
+	}
+}
+
+// handleReplicate processes a replication job - copies a chunk from source to target node.
+func (m *Manager) handleReplicate(ctx context.Context, job *jobs.Job) error {
+	var payload jobs.ReplicatePayload
+	if err := json.Unmarshal(job.Payload, &payload); err != nil {
+		return fmt.Errorf("unmarshal payload: %w", err)
+	}
+
+	m.logger.Info("replicating chunk",
+		"chunk_id", payload.ChunkID,
+		"source", payload.SourceNode,
+		"target", payload.TargetNode)
+
+	// Fetch chunk from source node
+	sourceURL := fmt.Sprintf("http://%s/internal/chunks/%s", payload.SourceNode, payload.ChunkID)
+	req, err := http.NewRequestWithContext(ctx, "GET", sourceURL, nil)
+	if err != nil {
+		return err
+	}
+
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return fmt.Errorf("fetch from source: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("source returned status %d", resp.StatusCode)
+	}
+
+	data, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return fmt.Errorf("read source data: %w", err)
+	}
+
+	// Push chunk to target node
+	targetURL := fmt.Sprintf("http://%s/internal/chunks/%s", payload.TargetNode, payload.ChunkID)
+	putReq, err := http.NewRequestWithContext(ctx, "PUT", targetURL, bytes.NewReader(data))
+	if err != nil {
+		return err
+	}
+	putReq.Header.Set("X-Expected-Checksum", payload.Checksum)
+
+	putResp, err := http.DefaultClient.Do(putReq)
+	if err != nil {
+		return fmt.Errorf("push to target: %w", err)
+	}
+	defer putResp.Body.Close()
+
+	if putResp.StatusCode != http.StatusOK && putResp.StatusCode != http.StatusCreated {
+		return fmt.Errorf("target returned status %d", putResp.StatusCode)
+	}
+
+	m.logger.Info("chunk replicated successfully", "chunk_id", payload.ChunkID)
+	return nil
+}
+
+// handleRepair processes a repair job - finds a source node and triggers replication.
+func (m *Manager) handleRepair(ctx context.Context, job *jobs.Job) error {
+	var payload jobs.RepairPayload
+	if err := json.Unmarshal(job.Payload, &payload); err != nil {
+		return fmt.Errorf("unmarshal payload: %w", err)
+	}
+
+	m.logger.Info("repairing chunk",
+		"chunk_id", payload.ChunkID,
+		"desired", payload.DesiredCount,
+		"current_nodes", payload.CurrentNodes)
+
+	// Find active nodes holding the chunk
+	var activeSourceNodes []string
+	for _, nodeID := range payload.CurrentNodes {
+		node, err := m.store.GetNode(ctx, nodeID)
+		if err != nil {
+			continue
+		}
+		if node.Status == "active" {
+			activeSourceNodes = append(activeSourceNodes, nodeID)
+		}
+	}
+
+	if len(activeSourceNodes) == 0 {
+		return fmt.Errorf("no active source nodes for chunk %s", payload.ChunkID)
+	}
+
+	// Get all active nodes
+	allNodes, err := m.store.GetActiveNodes(ctx)
+	if err != nil {
+		return err
+	}
+
+	// Find candidate target nodes (not already holding the chunk)
+	currentSet := make(map[string]bool)
+	for _, n := range payload.CurrentNodes {
+		currentSet[n] = true
+	}
+
+	var candidates []string
+	for _, n := range allNodes {
+		if !currentSet[n.ID] {
+			candidates = append(candidates, n.ID)
+		}
+	}
+
+	needed := payload.DesiredCount - len(activeSourceNodes)
+	if needed <= 0 {
+		m.logger.Info("chunk already has enough active replicas", "chunk_id", payload.ChunkID)
+		return nil
+	}
+
+	if len(candidates) < needed {
+		m.logger.Warn("not enough candidate nodes for full repair",
+			"chunk_id", payload.ChunkID,
+			"needed", needed,
+			"available", len(candidates))
+		needed = len(candidates)
+	}
+
+	// Shuffle candidates and pick targets
+	rand.Shuffle(len(candidates), func(i, j int) {
+		candidates[i], candidates[j] = candidates[j], candidates[i]
+	})
+
+	// Get the chunk metadata for checksum
+	sourceNode, err := m.store.GetNode(ctx, activeSourceNodes[0])
+	if err != nil {
+		return err
+	}
+
+	for i := 0; i < needed; i++ {
+		repPayload, _ := json.Marshal(jobs.ReplicatePayload{
+			ChunkID:    payload.ChunkID,
+			SourceNode: sourceNode.Address,
+			TargetNode: candidates[i],
+		})
+
+		repJob := &jobs.Job{
+			ID:      fmt.Sprintf("rep-%s-%s-%d", payload.ChunkID, candidates[i], time.Now().UnixNano()),
+			Type:    jobs.JobTypeReplicate,
+			Payload: repPayload,
+		}
+
+		if err := m.queue.Submit(repJob); err != nil {
+			m.logger.Error("failed to submit replication job", "error", err)
+		}
+	}
+
+	return nil
+}
+
+// handleVerify processes a verification job - checks chunk integrity on a node.
+func (m *Manager) handleVerify(ctx context.Context, job *jobs.Job) error {
+	var payload jobs.VerifyPayload
+	if err := json.Unmarshal(job.Payload, &payload); err != nil {
+		return fmt.Errorf("unmarshal payload: %w", err)
+	}
+
+	node, err := m.store.GetNode(ctx, payload.NodeID)
+	if err != nil {
+		return err
+	}
+
+	verifyURL := fmt.Sprintf("http://%s/internal/chunks/%s/verify?checksum=%s",
+		node.Address, payload.ChunkID, payload.Checksum)
+
+	req, err := http.NewRequestWithContext(ctx, "GET", verifyURL, nil)
+	if err != nil {
+		return err
+	}
+
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return fmt.Errorf("verify request failed: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("chunk verification failed on node %s", payload.NodeID)
+	}
+
+	return nil
+}
+
+// PlaceChunk selects nodes for a new chunk using round-robin with load awareness.
+func (m *Manager) PlaceChunk(ctx context.Context) ([]metadata.StorageNode, error) {
+	activeNodes, err := m.store.GetActiveNodes(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	if len(activeNodes) == 0 {
+		return nil, fmt.Errorf("no active storage nodes available")
+	}
+
+	count := m.config.ReplicaCount
+	if count > len(activeNodes) {
+		count = len(activeNodes)
+	}
+
+	// Simple: sort by used bytes (least loaded first), pick top N
+	for i := 0; i < len(activeNodes)-1; i++ {
+		for j := i + 1; j < len(activeNodes); j++ {
+			if activeNodes[j].UsedBytes < activeNodes[i].UsedBytes {
+				activeNodes[i], activeNodes[j] = activeNodes[j], activeNodes[i]
+			}
+		}
+	}
+
+	return activeNodes[:count], nil
+}

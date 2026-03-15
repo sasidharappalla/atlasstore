@@ -1,0 +1,133 @@
+version: "3.8"
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: atlasstore
+      POSTGRES_USER: atlas
+      POSTGRES_PASSWORD: atlaspass
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./schema.sql:/docker-entrypoint-initdb.d/schema.sql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U atlas -d atlasstore"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  metadata:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+      args:
+        SERVICE: metadata
+    environment:
+      METADATA_PORT: "8081"
+      DATABASE_URL: "postgres://atlas:atlaspass@postgres:5432/atlasstore?sslmode=disable"
+    ports:
+      - "8081:8081"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:8081/health"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  storage-node-1:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+      args:
+        SERVICE: storage-node
+    environment:
+      STORAGE_PORT: "8082"
+      NODE_ID: "node-1"
+      DATA_DIR: "/data"
+      METADATA_ADDR: "http://metadata:8081"
+    ports:
+      - "8082:8082"
+    volumes:
+      - storage1:/data
+    depends_on:
+      metadata:
+        condition: service_healthy
+
+  storage-node-2:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+      args:
+        SERVICE: storage-node
+    environment:
+      STORAGE_PORT: "8082"
+      NODE_ID: "node-2"
+      DATA_DIR: "/data"
+      METADATA_ADDR: "http://metadata:8081"
+    ports:
+      - "8092:8082"
+    volumes:
+      - storage2:/data
+    depends_on:
+      metadata:
+        condition: service_healthy
+
+  storage-node-3:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+      args:
+        SERVICE: storage-node
+    environment:
+      STORAGE_PORT: "8082"
+      NODE_ID: "node-3"
+      DATA_DIR: "/data"
+      METADATA_ADDR: "http://metadata:8081"
+    ports:
+      - "8093:8082"
+    volumes:
+      - storage3:/data
+    depends_on:
+      metadata:
+        condition: service_healthy
+
+  gateway:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+      args:
+        SERVICE: gateway
+    environment:
+      GATEWAY_PORT: "8080"
+      METADATA_ADDR: "http://metadata:8081"
+      SIGNING_SECRET: "atlas-prod-secret-change-me"
+    ports:
+      - "8080:8080"
+    depends_on:
+      metadata:
+        condition: service_healthy
+
+  worker:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+      args:
+        SERVICE: worker
+    environment:
+      WORKER_PORT: "8083"
+      METADATA_ADDR: "http://metadata:8081"
+    ports:
+      - "8083:8083"
+    depends_on:
+      metadata:
+        condition: service_healthy
+
+volumes:
+  pgdata:
+  storage1:
+  storage2:
+  storage3:
