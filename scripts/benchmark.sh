@@ -1,6 +1,6 @@
 #!/bin/bash
 # AtlasStore Benchmark Script
-# Tests concurrent uploads/downloads and measures p50, p95, throughput, and failure-recovery.
+# Tests concurrent uploads/downloads and measures p50, p95, and throughput.
 
 set -e
 

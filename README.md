@@ -14,17 +14,17 @@
 
 <br />
 
-> ⚡ **Stop worrying about data loss and massive scale.** AtlasStore handles the heavy lifting of storing, replicating, and repairing your objects across multiple nodes with ease. Built with raw performance and fault-tolerance in mind, it provides an S3-like experience mapped over an internally managed chunking and replication engine.
+> ⚡ AtlasStore splits objects into chunks, stores three copies of each across multiple nodes, and keeps serving reads when a node goes down. It provides an S3-like experience mapped over an internally managed chunking and replication engine.
 
 ## 🌟 Why AtlasStore?
 
-AtlasStore isn't just a toy metadata wrapper; it's a fully realized, structurally sound distributed storage layer. From intelligent chunking algorithms to background self-healing workers—AtlasStore is built to survive chaos.
+AtlasStore is a distributed storage layer written in Go. It covers chunking, replication, checksum validation, and reads that fail over to another replica.
 
 ### 🔥 Killer Features
 
 - **📦 Intelligent Chunking**: Automatically slices huge files into manageable 4MB blocks for lightning-fast, parallel distribution across nodes.
 - **🛡️ 3-Way Replication**: Sleep peacefully knowing your data is robustly replicated across multiple storage nodes for top-tier durability.
-- **🛠️ Self-Healing Engine**: A dedicated background worker hunts for missing heartbeats and under-replicated chunks, triggering automatic data repairs instantly.
+- **🛠️ Read Failover**: If a storage node goes down, the gateway reads each chunk from another replica. Automatic repair of lost replicas is not working yet; see [Known Limitations](#-known-limitations).
 - **🔐 Secure by Default**: Built-in HMAC-SHA256 signed URLs offer secure uploads/downloads without ever exposing your permanent credentials.
 - **✅ Cryptographic Integrity**: Strict SHA-256 validation guarantees that your data is perfectly identical from write, to replication, to read.
 - **🚀 Insanely Concurrent**: Fully leverages Go routines to coordinate parallel chunk IO operations and bounded worker pools seamlessly.
@@ -39,7 +39,7 @@ Under the hood, **AtlasStore** orchestrates a ballet of six distinct components:
 1. **🌐 API Gateway** — The client-facing entry point. Handles auth, rate limiting, signed URLs, and dynamic request routing.
 2. **🗃️ Metadata Service** — The brain. Stores bucket info, object metadata, chunk physical locations, checksums, and version history.
 3. **💾 Storage Nodes** — The muscle. Stores object chunks efficiently on disk via internal APIs (put/get/delete/replicate).
-4. **👷 Replication Worker** — The medic. Background jobs for replica creation, node repair, cleanup, and continuous checksum validation.
+4. **👷 Replication Worker** — Background jobs for replica creation, repair, and cleanup. Work in progress: it is not connected to the metadata service yet.
 5. **⚙️ Job Queue** — Coordinates async tasks with bounded worker pools, automatic retries, and rigid idempotency.
 6. **📈 Monitoring Dashboard** — Structured logs, deep health checks, and Prometheus-compatible endpoints.
 
@@ -139,12 +139,26 @@ CONCURRENCY=50 NUM_OBJECTS=500 OBJECT_SIZE=8388608 ./scripts/benchmark.sh
 
 ## 🚨 Failure Scenarios (Chaos Engineering)
 
-AtlasStore is designed to survive when things go terribly wrong. Try it yourself:
+Objects stay readable when a storage node goes down. Try it yourself after `make run-local`:
 
-1. **Kill a Node**: `docker stop atlasstore-storage-node-2`
-2. **Observe**: The Replication Worker instantly detects the missing heartbeats and marks the node as dead.
-3. **Healing**: The background repair loop identifies the under-replicated chunks and seamlessly reconstructs the data across the surviving nodes.
-4. **Victory**: Run `curl http://localhost:8080/v1/buckets/test/objects/myfile` — your data never skipped a beat.
+1. **Store something**: create `my-bucket` and upload `hello.txt` using the [usage examples](#-usage-examples).
+2. **Stop node 2**:
+   ```bash
+   kill $(lsof -ti tcp:8092 -sTCP:LISTEN)
+   ```
+3. **Read it back**: the gateway serves the object from the remaining replicas.
+   ```bash
+   curl http://localhost:8080/v1/buckets/my-bucket/objects/hello.txt \
+     -H "Authorization: Bearer atlas-dev-token"
+   ```
+
+---
+
+## 🚧 Known Limitations
+
+- **No automatic repair yet.** The repair loop is written, but the worker uses its own in-memory store instead of the metadata service, so it never sees the real nodes or chunks. Lost replicas are not rebuilt.
+- **Stopped nodes stay listed as active**, for the same reason.
+- **Uploads made while a node is down can have fewer than three copies**, and the missing copies are not added later.
 
 ---
 

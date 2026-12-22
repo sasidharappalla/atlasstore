@@ -71,6 +71,9 @@ AtlasStore is a distributed object-storage platform built in Go. It demonstrates
 - Internal APIs for put/get/delete/verify/list operations
 
 ### Replication Worker (cmd/worker)
+
+> **Status:** work in progress. The worker uses its own in-memory store and is not connected to the metadata service yet, so the repair loop and heartbeat monitoring below do not act on a running cluster.
+
 - Background job processing with bounded worker pool
 - Repair loop: periodically scans for under-replicated chunks
 - Heartbeat monitoring: marks nodes as suspect/dead based on timeout
@@ -87,7 +90,7 @@ AtlasStore is a distributed object-storage platform built in Go. It demonstrates
 4. Gateway splits file into 4MB chunks
 5. For each chunk, gateway concurrently uploads to N storage nodes (default 3)
 6. Each storage node computes SHA-256 and stores to disk atomically
-7. Gateway commits object metadata only after all required replicas succeed
+7. Gateway commits object metadata, recording only the nodes that stored each chunk
 8. Gateway stores chunk metadata (chunk ID, node IDs, checksums)
 
 ### Download Flow
@@ -99,7 +102,10 @@ AtlasStore is a distributed object-storage platform built in Go. It demonstrates
 6. If a node fails, gateway automatically tries the next replica
 7. Chunks are reassembled in order and streamed to client
 
-### Failure Recovery Flow
+### Failure Recovery Flow (planned)
+
+Reads already fail over to another replica (see Download Flow). Automatic repair is designed to work as follows, but is not working end to end yet:
+
 1. Storage node stops sending heartbeats
 2. Worker marks node as "suspect" after heartbeat timeout
 3. Worker marks node as "dead" after 2x timeout
@@ -119,7 +125,7 @@ AtlasStore is a distributed object-storage platform built in Go. It demonstrates
 ### Sync vs Async Replication
 - **Choice**: Initial upload is synchronous to N nodes; repair is async
 - **Tradeoff**: Upload latency scales with replica count
-- **Rationale**: Guarantees minimum replicas on write; background repair handles failures
+- **Rationale**: Writes the replicas up front; background repair is planned to replace any that are lost
 
 ### Chunk Size (4MB default)
 - **Tradeoff**: Smaller chunks = more metadata overhead, better parallelism; larger chunks = less overhead, worse granularity
@@ -149,5 +155,5 @@ AtlasStore is a distributed object-storage platform built in Go. It demonstrates
 - **Unit Tests**: Individual package tests with `testing` and `httptest`
 - **Integration Tests**: Full request path tests with in-memory backends
 - **Concurrency Tests**: Race condition testing with `-race` flag
-- **Failure Injection**: Stop storage node containers to verify repair
+- **Failure Injection**: Stop a storage node to verify that reads fail over to another replica
 - **Benchmark Scripts**: Concurrent upload/download with p50/p95 measurements
