@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"math/rand"
 	"net/http"
+	"slices"
 	"sync"
 	"time"
 
@@ -35,24 +36,37 @@ func DefaultConfig() Config {
 	}
 }
 
+// Store is the cluster metadata the manager works on. metadata.Client provides
+// it over HTTP, and any metadata.Store can be used directly.
+type Store interface {
+	GetUnderReplicatedChunks(ctx context.Context, desiredCount int) ([]metadata.Chunk, error)
+	UpdateChunkNodes(ctx context.Context, chunkID string, nodeIDs []string) error
+	ListNodes(ctx context.Context) ([]metadata.StorageNode, error)
+	GetActiveNodes(ctx context.Context) ([]metadata.StorageNode, error)
+	GetNode(ctx context.Context, id string) (*metadata.StorageNode, error)
+	UpdateNode(ctx context.Context, node metadata.StorageNode) error
+}
+
 // Manager orchestrates replication operations.
 type Manager struct {
 	config   Config
-	store    metadata.Store
+	store    Store
 	queue    *jobs.Queue
 	logger   *slog.Logger
-	mu       sync.RWMutex
+	mu        sync.Mutex
+	repairing map[string]bool // chunks with a repair job queued or running
 	cancel   context.CancelFunc
 	wg       sync.WaitGroup
 }
 
 // NewManager creates a replication manager.
-func NewManager(config Config, store metadata.Store, queue *jobs.Queue, logger *slog.Logger) *Manager {
+func NewManager(config Config, store Store, queue *jobs.Queue, logger *slog.Logger) *Manager {
 	return &Manager{
 		config: config,
 		store:  store,
 		queue:  queue,
 		logger: logger,
+		repairing: make(map[string]bool),
 	}
 }
 
@@ -110,25 +124,67 @@ func (m *Manager) scanAndRepair(ctx context.Context) {
 		m.logger.Info("found under-replicated chunks", "count", len(chunks))
 	}
 
+	activeNodes, err := m.store.GetActiveNodes(ctx)
+	if err != nil {
+		m.logger.Error("failed to get active nodes", "error", err)
+		return
+	}
+
 	for _, chunk := range chunks {
+		copies := 0
+		for _, node := range activeNodes {
+			if slices.Contains(chunk.NodeIDs, node.ID) {
+				copies++
+			}
+		}
+		if copies == 0 {
+			m.logger.Error("no active node holds this chunk", "chunk_id", chunk.ID, "nodes", chunk.NodeIDs)
+			continue
+		}
+		if copies == len(activeNodes) {
+			continue // no spare node to copy to
+		}
+		if !m.beginRepair(chunk.ID) {
+			continue
+		}
+
 		payload, _ := json.Marshal(jobs.RepairPayload{
 			ChunkID:      chunk.ID,
 			DesiredCount: m.config.ReplicaCount,
 			CurrentNodes: chunk.NodeIDs,
+			Checksum:     chunk.Checksum,
 		})
 
 		job := &jobs.Job{
 			ID:             fmt.Sprintf("repair-%s-%d", chunk.ID, time.Now().UnixNano()),
 			Type:           jobs.JobTypeRepair,
 			Payload:        payload,
-			IdempotencyKey: fmt.Sprintf("repair-%s", chunk.ID),
+			MaxAttempts:    1, // the next scan retries with fresh metadata
 		}
 
 		if err := m.queue.Submit(job); err != nil {
-			// May already be queued due to idempotency
-			m.logger.Debug("could not submit repair job", "chunk_id", chunk.ID, "error", err)
+			m.endRepair(chunk.ID)
+			m.logger.Warn("could not submit repair job", "chunk_id", chunk.ID, "error", err)
 		}
 	}
+}
+
+// beginRepair claims a chunk for repair. It returns false if a repair is already
+// queued or running.
+func (m *Manager) beginRepair(chunkID string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.repairing[chunkID] {
+		return false
+	}
+	m.repairing[chunkID] = true
+	return true
+}
+
+func (m *Manager) endRepair(chunkID string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.repairing, chunkID)
 }
 
 // heartbeatLoop monitors node health and marks nodes as suspect/dead.
@@ -182,7 +238,10 @@ func (m *Manager) handleReplicate(ctx context.Context, job *jobs.Job) error {
 	if err := json.Unmarshal(job.Payload, &payload); err != nil {
 		return fmt.Errorf("unmarshal payload: %w", err)
 	}
+	return m.replicate(ctx, payload)
+}
 
+func (m *Manager) replicate(ctx context.Context, payload jobs.ReplicatePayload) error {
 	m.logger.Info("replicating chunk",
 		"chunk_id", payload.ChunkID,
 		"source", payload.SourceNode,
@@ -232,12 +291,15 @@ func (m *Manager) handleReplicate(ctx context.Context, job *jobs.Job) error {
 	return nil
 }
 
-// handleRepair processes a repair job - finds a source node and triggers replication.
+// handleRepair processes a repair job - copies a chunk to enough new nodes and
+// records where the copies are.
 func (m *Manager) handleRepair(ctx context.Context, job *jobs.Job) error {
 	var payload jobs.RepairPayload
 	if err := json.Unmarshal(job.Payload, &payload); err != nil {
 		return fmt.Errorf("unmarshal payload: %w", err)
 	}
+
+	defer m.endRepair(payload.ChunkID)
 
 	m.logger.Info("repairing chunk",
 		"chunk_id", payload.ChunkID,
@@ -272,10 +334,10 @@ func (m *Manager) handleRepair(ctx context.Context, job *jobs.Job) error {
 		currentSet[n] = true
 	}
 
-	var candidates []string
+	var candidates []metadata.StorageNode
 	for _, n := range allNodes {
 		if !currentSet[n.ID] {
-			candidates = append(candidates, n.ID)
+			candidates = append(candidates, n)
 		}
 	}
 
@@ -298,27 +360,25 @@ func (m *Manager) handleRepair(ctx context.Context, job *jobs.Job) error {
 		candidates[i], candidates[j] = candidates[j], candidates[i]
 	})
 
-	// Get the chunk metadata for checksum
 	sourceNode, err := m.store.GetNode(ctx, activeSourceNodes[0])
 	if err != nil {
 		return err
 	}
 
-	for i := 0; i < needed; i++ {
-		repPayload, _ := json.Marshal(jobs.ReplicatePayload{
+	// Nodes that are down stay in the list: their copies count again if they return.
+	nodeIDs := slices.Clone(payload.CurrentNodes)
+	for _, target := range candidates[:needed] {
+		if err := m.replicate(ctx, jobs.ReplicatePayload{
 			ChunkID:    payload.ChunkID,
 			SourceNode: sourceNode.Address,
-			TargetNode: candidates[i],
-		})
-
-		repJob := &jobs.Job{
-			ID:      fmt.Sprintf("rep-%s-%s-%d", payload.ChunkID, candidates[i], time.Now().UnixNano()),
-			Type:    jobs.JobTypeReplicate,
-			Payload: repPayload,
+			TargetNode: target.Address,
+			Checksum:   payload.Checksum,
+		}); err != nil {
+			return err
 		}
-
-		if err := m.queue.Submit(repJob); err != nil {
-			m.logger.Error("failed to submit replication job", "error", err)
+		nodeIDs = append(nodeIDs, target.ID)
+		if err := m.store.UpdateChunkNodes(ctx, payload.ChunkID, nodeIDs); err != nil {
+			return fmt.Errorf("record new copy: %w", err)
 		}
 	}
 

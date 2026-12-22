@@ -61,6 +61,7 @@ type RepairPayload struct {
 	ChunkID       string `json:"chunk_id"`
 	DesiredCount  int    `json:"desired_count"`
 	CurrentNodes  []string `json:"current_nodes"`
+	Checksum      string `json:"checksum"`
 }
 
 // VerifyPayload is the payload for verification jobs.

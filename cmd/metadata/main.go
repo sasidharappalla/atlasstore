@@ -248,6 +248,26 @@ func main() {
 		}
 	})
 
+	mux.HandleFunc("/chunks/nodes", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPut {
+			httpapi.WriteError(w, http.StatusMethodNotAllowed, "method not allowed")
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+		defer cancel()
+
+		var update md.ChunkNodes
+		if err := httpapi.ReadJSON(r, &update); err != nil {
+			httpapi.WriteError(w, http.StatusBadRequest, "invalid body")
+			return
+		}
+		if err := store.UpdateChunkNodes(ctx, update.ChunkID, update.NodeIDs); err != nil {
+			httpapi.WriteError(w, http.StatusNotFound, err.Error())
+			return
+		}
+		httpapi.WriteJSON(w, http.StatusOK, update)
+	})
+
 	mux.HandleFunc("/chunks/under-replicated", func(w http.ResponseWriter, r *http.Request) {
 		ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 		defer cancel()

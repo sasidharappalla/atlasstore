@@ -43,6 +43,12 @@ type Chunk struct {
 	NodeIDs   []string `json:"node_ids"` // nodes holding this chunk
 }
 
+// ChunkNodes is the request body for updating which nodes hold a chunk.
+type ChunkNodes struct {
+	ChunkID string   `json:"chunk_id"`
+	NodeIDs []string `json:"node_ids"`
+}
+
 // StorageNode represents a storage node in the cluster.
 type StorageNode struct {
 	ID          string    `json:"id"`
@@ -85,6 +91,7 @@ type Store interface {
 
 	// Node operations
 	RegisterNode(ctx context.Context, node StorageNode) error
+	// UpdateNode sets LastSeen to now (a heartbeat) unless node.LastSeen is given.
 	UpdateNode(ctx context.Context, node StorageNode) error
 	GetNode(ctx context.Context, id string) (*StorageNode, error)
 	ListNodes(ctx context.Context) ([]StorageNode, error)
@@ -320,7 +327,10 @@ func (m *MemoryStore) UpdateNode(ctx context.Context, node StorageNode) error {
 	if node.Status != "" {
 		existing.Status = node.Status
 	}
-	existing.LastSeen = time.Now()
+	existing.LastSeen = node.LastSeen
+	if existing.LastSeen.IsZero() {
+		existing.LastSeen = time.Now()
+	}
 	existing.TotalBytes = node.TotalBytes
 	existing.UsedBytes = node.UsedBytes
 	existing.ChunkCount = node.ChunkCount

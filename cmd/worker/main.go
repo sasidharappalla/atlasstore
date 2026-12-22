@@ -25,11 +25,7 @@ func main() {
 	port := envOr("WORKER_PORT", "8083")
 	workerCount := 8
 	metadataAddr := envOr("METADATA_ADDR", "http://localhost:8081")
-	_ = metadataAddr // used by replication manager via HTTP
-
-	// Use in-memory metadata store for standalone mode
-	// In production, this would be backed by the metadata service via HTTP
-	store := md.NewMemoryStore()
+	store := md.NewClient(metadataAddr)
 
 	mc := metrics.NewCollector()
 	startTime := time.Now()
