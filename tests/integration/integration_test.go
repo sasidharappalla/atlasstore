@@ -328,7 +328,7 @@ func TestStorageNode_ConcurrentWrites(t *testing.T) {
 
 func TestAuth_TokenValidation(t *testing.T) {
 	tokenStore := auth.NewTokenStore()
-	handler := auth.Middleware(tokenStore)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	handler := auth.Middleware(tokenStore, auth.NewSignedURL("test-secret"))(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		token := auth.GetToken(r.Context())
 		if token == nil {
 			t.Error("expected token in context")
@@ -360,13 +360,13 @@ func TestAuth_TokenValidation(t *testing.T) {
 	resp.Body.Close()
 
 	// Health endpoint should skip auth
-	handler2 := auth.Middleware(tokenStore)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	handler2 := auth.Middleware(tokenStore, auth.NewSignedURL("test-secret"))(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	}))
 	mux := http.NewServeMux()
 	mux.Handle("/health", handler2)
 	mux.Handle("/test", handler2)
-	srv2 := httptest.NewServer(auth.Middleware(tokenStore)(mux))
+	srv2 := httptest.NewServer(auth.Middleware(tokenStore, auth.NewSignedURL("test-secret"))(mux))
 	defer srv2.Close()
 
 	resp, _ = http.Get(srv2.URL + "/health")

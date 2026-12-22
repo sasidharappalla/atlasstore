@@ -41,6 +41,7 @@ func DefaultConfig() Config {
 type Store interface {
 	GetUnderReplicatedChunks(ctx context.Context, desiredCount int) ([]metadata.Chunk, error)
 	UpdateChunkNodes(ctx context.Context, chunkID string, nodeIDs []string) error
+	ListChunks(ctx context.Context) ([]metadata.Chunk, error)
 	ListNodes(ctx context.Context) ([]metadata.StorageNode, error)
 	GetActiveNodes(ctx context.Context) ([]metadata.StorageNode, error)
 	GetNode(ctx context.Context, id string) (*metadata.StorageNode, error)
@@ -49,23 +50,23 @@ type Store interface {
 
 // Manager orchestrates replication operations.
 type Manager struct {
-	config   Config
-	store    Store
-	queue    *jobs.Queue
-	logger   *slog.Logger
+	config    Config
+	store     Store
+	queue     *jobs.Queue
+	logger    *slog.Logger
 	mu        sync.Mutex
 	repairing map[string]bool // chunks with a repair job queued or running
-	cancel   context.CancelFunc
-	wg       sync.WaitGroup
+	cancel    context.CancelFunc
+	wg        sync.WaitGroup
 }
 
 // NewManager creates a replication manager.
 func NewManager(config Config, store Store, queue *jobs.Queue, logger *slog.Logger) *Manager {
 	return &Manager{
-		config: config,
-		store:  store,
-		queue:  queue,
-		logger: logger,
+		config:    config,
+		store:     store,
+		queue:     queue,
+		logger:    logger,
 		repairing: make(map[string]bool),
 	}
 }
@@ -83,6 +84,10 @@ func (m *Manager) Start(ctx context.Context) {
 	m.wg.Add(2)
 	go m.repairLoop(ctx)
 	go m.heartbeatLoop(ctx)
+	if m.config.VerifyInterval > 0 {
+		m.wg.Add(1)
+		go m.verifyLoop(ctx)
+	}
 
 	m.logger.Info("replication manager started",
 		"replica_count", m.config.ReplicaCount,
@@ -156,10 +161,10 @@ func (m *Manager) scanAndRepair(ctx context.Context) {
 		})
 
 		job := &jobs.Job{
-			ID:             fmt.Sprintf("repair-%s-%d", chunk.ID, time.Now().UnixNano()),
-			Type:           jobs.JobTypeRepair,
-			Payload:        payload,
-			MaxAttempts:    1, // the next scan retries with fresh metadata
+			ID:          fmt.Sprintf("repair-%s-%d", chunk.ID, time.Now().UnixNano()),
+			Type:        jobs.JobTypeRepair,
+			Payload:     payload,
+			MaxAttempts: 1, // the next scan retries with fresh metadata
 		}
 
 		if err := m.queue.Submit(job); err != nil {
@@ -397,25 +402,108 @@ func (m *Manager) handleVerify(ctx context.Context, job *jobs.Job) error {
 		return err
 	}
 
-	verifyURL := fmt.Sprintf("http://%s/internal/chunks/%s/verify?checksum=%s",
-		node.Address, payload.ChunkID, payload.Checksum)
-
-	req, err := http.NewRequestWithContext(ctx, "GET", verifyURL, nil)
+	intact, err := m.verifyCopy(ctx, node.Address, payload.ChunkID, payload.Checksum)
 	if err != nil {
 		return err
 	}
+	if !intact {
+		return fmt.Errorf("chunk verification failed on node %s", payload.NodeID)
+	}
+	return nil
+}
 
+// verifyLoop periodically checks every live copy for damage (bit rot, lost files).
+func (m *Manager) verifyLoop(ctx context.Context) {
+	defer m.wg.Done()
+	ticker := time.NewTicker(m.config.VerifyInterval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			m.verifyAll(ctx)
+		}
+	}
+}
+
+func (m *Manager) verifyAll(ctx context.Context) {
+	chunks, err := m.store.ListChunks(ctx)
+	if err != nil {
+		m.logger.Error("failed to list chunks", "error", err)
+		return
+	}
+	activeNodes, err := m.store.GetActiveNodes(ctx)
+	if err != nil {
+		m.logger.Error("failed to get active nodes", "error", err)
+		return
+	}
+	for _, chunk := range chunks {
+		if ctx.Err() != nil {
+			return
+		}
+		if m.beginRepair(chunk.ID) {
+			m.verifyChunk(ctx, chunk, activeNodes)
+			m.endRepair(chunk.ID)
+		}
+	}
+}
+
+// verifyChunk drops damaged copies from the chunk's node list. The repair loop then
+// replaces them from a good copy.
+func (m *Manager) verifyChunk(ctx context.Context, chunk metadata.Chunk, activeNodes []metadata.StorageNode) {
+	var damaged []metadata.StorageNode
+	for _, node := range activeNodes {
+		if !slices.Contains(chunk.NodeIDs, node.ID) {
+			continue
+		}
+		intact, err := m.verifyCopy(ctx, node.Address, chunk.ID, chunk.Checksum)
+		if err != nil {
+			m.logger.Warn("could not verify copy", "chunk_id", chunk.ID, "node_id", node.ID, "error", err)
+		} else if !intact {
+			m.logger.Error("damaged copy found", "chunk_id", chunk.ID, "node_id", node.ID)
+			damaged = append(damaged, node)
+		}
+	}
+	if len(damaged) == 0 {
+		return
+	}
+
+	good := slices.DeleteFunc(slices.Clone(chunk.NodeIDs), func(id string) bool {
+		return slices.ContainsFunc(damaged, func(n metadata.StorageNode) bool { return n.ID == id })
+	})
+	if len(good) == 0 {
+		m.logger.Error("every copy of this chunk is damaged", "chunk_id", chunk.ID)
+		return
+	}
+	if err := m.store.UpdateChunkNodes(ctx, chunk.ID, good); err != nil {
+		m.logger.Error("failed to drop damaged copies", "chunk_id", chunk.ID, "error", err)
+	}
+}
+
+// verifyCopy reports whether a node's copy exists and matches the checksum. An error
+// means the node could not be asked.
+func (m *Manager) verifyCopy(ctx context.Context, address, chunkID, checksum string) (bool, error) {
+	url := fmt.Sprintf("http://%s/internal/chunks/%s/verify?checksum=%s", address, chunkID, checksum)
+	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
+	if err != nil {
+		return false, err
+	}
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
-		return fmt.Errorf("verify request failed: %w", err)
+		return false, fmt.Errorf("verify request failed: %w", err)
 	}
 	defer resp.Body.Close()
 
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("chunk verification failed on node %s", payload.NodeID)
+	switch resp.StatusCode {
+	case http.StatusOK:
+		return true, nil
+	case http.StatusNotFound, http.StatusConflict:
+		return false, nil
+	default:
+		return false, fmt.Errorf("verify returned status %d", resp.StatusCode)
 	}
-
-	return nil
 }
 
 // PlaceChunk selects nodes for a new chunk using round-robin with load awareness.

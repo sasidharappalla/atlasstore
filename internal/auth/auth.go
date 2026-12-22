@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -87,8 +88,8 @@ func GetToken(ctx context.Context) *Token {
 	return nil
 }
 
-// Middleware returns HTTP middleware that validates bearer tokens.
-func Middleware(store *TokenStore) func(http.Handler) http.Handler {
+// Middleware returns HTTP middleware that validates bearer tokens and signed URLs.
+func Middleware(store *TokenStore, signed *SignedURL) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			// Skip auth for health and metrics endpoints
@@ -97,8 +98,11 @@ func Middleware(store *TokenStore) func(http.Handler) http.Handler {
 				return
 			}
 
-			// Check for signed URL token in query params
-			if sig := r.URL.Query().Get("signature"); sig != "" {
+			if r.URL.Query().Has("signature") {
+				if !signed.ValidateRequest(r) {
+					http.Error(w, `{"error":"invalid or expired signed URL"}`, http.StatusForbidden)
+					return
+				}
 				next.ServeHTTP(w, r)
 				return
 			}
@@ -176,6 +180,22 @@ func (s *SignedURL) Validate(method, bucket, object string, signature string, ex
 	mac.Write([]byte(payload))
 	expected := hex.EncodeToString(mac.Sum(nil))
 	return hmac.Equal([]byte(expected), []byte(signature))
+}
+
+// ValidateRequest checks a request's signature against its own method, bucket and
+// object, so a signed URL gives access to nothing else.
+func (s *SignedURL) ValidateRequest(r *http.Request) bool {
+	path, ok := strings.CutPrefix(r.URL.Path, "/v1/buckets/")
+	if !ok {
+		return false
+	}
+	bucket, object, ok := strings.Cut(path, "/objects/")
+	if !ok {
+		return false
+	}
+	query := r.URL.Query()
+	expires, err := strconv.ParseInt(query.Get("expires"), 10, 64)
+	return err == nil && s.Validate(r.Method, bucket, object, query.Get("signature"), expires)
 }
 
 // RateLimiter implements a simple token-bucket rate limiter per client.

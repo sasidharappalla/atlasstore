@@ -6,11 +6,6 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"net"
-	"net/http"
-	"os"
-	"os/exec"
-	"path/filepath"
 	"testing"
 	"time"
 
@@ -84,99 +79,80 @@ func TestRepair_HealsEachNodeFailure(t *testing.T) {
 	}
 }
 
-// TestEndToEnd_SelfHealing runs the real services, kills one of four storage
-// nodes and waits for every chunk to have three live copies again. It then kills
-// two more nodes: the last one can only serve every file if the repair was real.
-func TestEndToEnd_SelfHealing(t *testing.T) {
-	if testing.Short() {
-		t.Skip("takes about a minute")
-	}
-	t.Parallel()
+// TestRepair_ReplacesDamagedCopy corrupts one copy on disk and deletes another. Both
+// must be found and rebuilt from the good one.
+func TestRepair_ReplacesDamagedCopy(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	store := md.NewMemoryStore()
+	data := []byte("chunk data")
 
-	bin := t.TempDir()
-	build := exec.Command("go", "build", "-o", bin, "./cmd/...")
-	build.Dir = "../.."
-	if out, err := build.CombinedOutput(); err != nil {
-		t.Fatalf("build: %v\n%s", err, out)
-	}
-	start := func(name string, env ...string) *exec.Cmd {
-		cmd := exec.Command(filepath.Join(bin, name))
-		cmd.Env = append(os.Environ(), env...)
-		if err := cmd.Start(); err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { cmd.Process.Kill(); cmd.Wait() })
-		return cmd
-	}
-
-	metaPort, gatePort := freePort(t), freePort(t)
-	meta, gate := "http://localhost:"+metaPort, "http://localhost:"+gatePort
-	start("metadata", "METADATA_PORT="+metaPort)
-	start("gateway", "GATEWAY_PORT="+gatePort, "METADATA_ADDR="+meta)
-	start("worker", "WORKER_PORT="+freePort(t), "METADATA_ADDR="+meta)
-	nodes := map[string]*exec.Cmd{}
-	for i := 1; i <= 4; i++ {
-		id := fmt.Sprintf("node-%d", i)
-		nodes[id] = start("storage-node", "NODE_ID="+id, "STORAGE_PORT="+freePort(t),
-			"DATA_DIR="+t.TempDir(), "METADATA_ADDR="+meta)
-	}
-	kill := func(id string) {
-		nodes[id].Process.Kill()
-		nodes[id].Wait()
-	}
-
-	client := md.NewClient(meta)
-	activeNodes := func() int {
-		nodes, _ := client.GetActiveNodes(context.Background())
-		return len(nodes)
-	}
-	waitFor(t, "four storage nodes", 20*time.Second, func() bool { return activeNodes() == 4 })
-
-	call := func(method, path string, body []byte) (int, []byte) {
-		req, _ := http.NewRequest(method, gate+path, bytes.NewReader(body))
-		req.Header.Set("Authorization", "Bearer atlas-dev-token")
-		resp, err := http.DefaultClient.Do(req)
+	disks := map[string]*storage.ChunkStore{}
+	for _, id := range []string{"n1", "n2", "n3"} {
+		cs, err := storage.NewChunkStore(t.TempDir())
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer resp.Body.Close()
-		got, _ := io.ReadAll(resp.Body)
-		return resp.StatusCode, got
+		cs.Put(ctx, "c1", data)
+		srv := newStorageTestServer(cs, id)
+		defer srv.Close()
+		disks[id] = cs
+		store.RegisterNode(ctx, md.StorageNode{ID: id, Address: srv.Listener.Addr().String()})
 	}
-	call("POST", "/v1/buckets", []byte(`{"name":"heal"}`))
+	store.PutChunks(ctx, []md.Chunk{{
+		ID: "c1", Bucket: "b", ObjectKey: "k", Checksum: md.ComputeChecksum(data),
+		NodeIDs: []string{"n1", "n2", "n3"},
+	}})
+	disks["n1"].Put(ctx, "c1", []byte("chunk dAta"))
+	disks["n2"].Delete(ctx, "c1")
+
+	queue := jobs.NewQueue(4, logger)
+	queue.Start(ctx)
+	replication.NewManager(replication.Config{
+		ReplicaCount: 3, RepairInterval: 50 * time.Millisecond,
+		HeartbeatTimeout: time.Hour, VerifyInterval: 70 * time.Millisecond,
+	}, store, queue, logger).Start(ctx)
+
+	waitFor(t, "both damaged copies to be rebuilt", 15*time.Second, func() bool {
+		for _, disk := range disks {
+			if got, err := disk.Get(ctx, "c1"); err != nil || !bytes.Equal(got, data) {
+				return false
+			}
+		}
+		return true
+	})
+}
+
+// TestEndToEnd_SelfHealing kills one of four storage nodes and waits for every chunk
+// to have three live copies again. It then kills two more nodes: the last one can
+// only serve every file if the repair was real.
+func TestEndToEnd_SelfHealing(t *testing.T) {
+	if testing.Short() {
+		t.Skip("takes about 30 seconds")
+	}
+	t.Parallel()
+	c := startCluster(t, 4)
+
 	const files = 10
 	content := func(i int) []byte { return bytes.Repeat([]byte{byte('a' + i)}, 6<<20) } // two chunks each
-	for i := 0; i < files; i++ {
-		if code, msg := call("PUT", fmt.Sprintf("/v1/buckets/heal/objects/f%d", i), content(i)); code != http.StatusOK {
-			t.Fatalf("upload %d: %d %s", i, code, msg)
-		}
+	for i := range files {
+		c.put(fmt.Sprintf("f%d", i), content(i))
 	}
 
-	kill("node-2")
+	c.kill("node-2")
 	killed := time.Now()
-	waitFor(t, "node-2 to be noticed", 30*time.Second, func() bool { return activeNodes() == 3 })
+	waitFor(t, "node-2 to be noticed", 30*time.Second, func() bool { return c.activeNodes() == 3 })
 	t.Logf("node-2 noticed after %s", time.Since(killed).Round(time.Second))
 	waitFor(t, "three live copies of every chunk", 45*time.Second, func() bool {
-		under, err := client.GetUnderReplicatedChunks(context.Background(), 3)
+		under, err := c.meta.GetUnderReplicatedChunks(context.Background(), 3)
 		return err == nil && len(under) == 0
 	})
 	t.Logf("all chunks back to three copies after %s", time.Since(killed).Round(time.Second))
 
-	kill("node-1")
-	kill("node-3")
-	for i := 0; i < files; i++ {
-		if code, got := call("GET", fmt.Sprintf("/v1/buckets/heal/objects/f%d", i), nil); code != http.StatusOK || !bytes.Equal(got, content(i)) {
-			t.Errorf("file %d not intact on the last node: status %d, %d bytes", i, code, len(got))
-		}
+	c.kill("node-1")
+	c.kill("node-3")
+	for i := range files {
+		c.expect(fmt.Sprintf("f%d", i), content(i))
 	}
-}
-
-func freePort(t *testing.T) string {
-	l, err := net.Listen("tcp", "localhost:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer l.Close()
-	_, port, _ := net.SplitHostPort(l.Addr().String())
-	return port
 }

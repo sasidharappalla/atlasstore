@@ -26,26 +26,26 @@ const (
 type JobStatus string
 
 const (
-	StatusPending    JobStatus = "pending"
-	StatusRunning    JobStatus = "running"
-	StatusCompleted  JobStatus = "completed"
-	StatusFailed     JobStatus = "failed"
-	StatusRetrying   JobStatus = "retrying"
+	StatusPending   JobStatus = "pending"
+	StatusRunning   JobStatus = "running"
+	StatusCompleted JobStatus = "completed"
+	StatusFailed    JobStatus = "failed"
+	StatusRetrying  JobStatus = "retrying"
 )
 
 // Job represents a unit of work.
 type Job struct {
-	ID           string          `json:"id"`
-	Type         JobType         `json:"type"`
-	Status       JobStatus       `json:"status"`
-	Payload      json.RawMessage `json:"payload"`
-	CreatedAt    time.Time       `json:"created_at"`
-	StartedAt    *time.Time      `json:"started_at,omitempty"`
-	CompletedAt  *time.Time      `json:"completed_at,omitempty"`
-	Attempts     int             `json:"attempts"`
-	MaxAttempts  int             `json:"max_attempts"`
-	Error        string          `json:"error,omitempty"`
-	IdempotencyKey string        `json:"idempotency_key"`
+	ID             string          `json:"id"`
+	Type           JobType         `json:"type"`
+	Status         JobStatus       `json:"status"`
+	Payload        json.RawMessage `json:"payload"`
+	CreatedAt      time.Time       `json:"created_at"`
+	StartedAt      *time.Time      `json:"started_at,omitempty"`
+	CompletedAt    *time.Time      `json:"completed_at,omitempty"`
+	Attempts       int             `json:"attempts"`
+	MaxAttempts    int             `json:"max_attempts"`
+	Error          string          `json:"error,omitempty"`
+	IdempotencyKey string          `json:"idempotency_key"`
 }
 
 // ReplicatePayload is the payload for replication jobs.
@@ -58,10 +58,10 @@ type ReplicatePayload struct {
 
 // RepairPayload is the payload for repair jobs.
 type RepairPayload struct {
-	ChunkID       string `json:"chunk_id"`
-	DesiredCount  int    `json:"desired_count"`
-	CurrentNodes  []string `json:"current_nodes"`
-	Checksum      string `json:"checksum"`
+	ChunkID      string   `json:"chunk_id"`
+	DesiredCount int      `json:"desired_count"`
+	CurrentNodes []string `json:"current_nodes"`
+	Checksum     string   `json:"checksum"`
 }
 
 // VerifyPayload is the payload for verification jobs.

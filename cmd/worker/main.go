@@ -33,12 +33,18 @@ func main() {
 	// Create job queue with worker pool
 	queue := jobs.NewQueue(workerCount, logger)
 
+	scrubInterval, err := time.ParseDuration(envOr("SCRUB_INTERVAL", "1h"))
+	if err != nil {
+		logger.Error("invalid SCRUB_INTERVAL", "error", err)
+		os.Exit(1)
+	}
+
 	// Create replication manager
 	repConfig := replication.Config{
 		ReplicaCount:     3,
 		RepairInterval:   30 * time.Second,
 		HeartbeatTimeout: 15 * time.Second,
-		VerifyInterval:   5 * time.Minute,
+		VerifyInterval:   scrubInterval, // reads every live copy, so keep it infrequent
 	}
 	repManager := replication.NewManager(repConfig, store, queue, logger)
 

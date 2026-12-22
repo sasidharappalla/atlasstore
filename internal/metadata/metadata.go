@@ -7,8 +7,11 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
+	"errors"
 	"fmt"
+	"slices"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 )
@@ -43,6 +46,22 @@ type Chunk struct {
 	NodeIDs   []string `json:"node_ids"` // nodes holding this chunk
 }
 
+// ErrNotFound is returned when a bucket, object, chunk or node does not exist.
+var ErrNotFound = errors.New("not found")
+
+// Manifest is one version of an object together with its chunks. Object and chunks
+// are always read and written as a unit, so readers never see a mix of versions.
+type Manifest struct {
+	Object Object  `json:"object"`
+	Chunks []Chunk `json:"chunks"`
+}
+
+// CommitResult reports the new version and the chunks it replaced.
+type CommitResult struct {
+	Version  int     `json:"version"`
+	Replaced []Chunk `json:"replaced"`
+}
+
 // ChunkNodes is the request body for updating which nodes hold a chunk.
 type ChunkNodes struct {
 	ChunkID string   `json:"chunk_id"`
@@ -51,21 +70,21 @@ type ChunkNodes struct {
 
 // StorageNode represents a storage node in the cluster.
 type StorageNode struct {
-	ID          string    `json:"id"`
-	Address     string    `json:"address"`
-	Status      string    `json:"status"` // "active", "suspect", "dead"
-	LastSeen    time.Time `json:"last_seen"`
-	TotalBytes  int64     `json:"total_bytes"`
-	UsedBytes   int64     `json:"used_bytes"`
-	ChunkCount  int64     `json:"chunk_count"`
+	ID         string    `json:"id"`
+	Address    string    `json:"address"`
+	Status     string    `json:"status"` // "active", "suspect", "dead"
+	LastSeen   time.Time `json:"last_seen"`
+	TotalBytes int64     `json:"total_bytes"`
+	UsedBytes  int64     `json:"used_bytes"`
+	ChunkCount int64     `json:"chunk_count"`
 }
 
 // ReplicationState tracks replication status of chunks.
 type ReplicationState struct {
-	ChunkID       string `json:"chunk_id"`
-	DesiredCount  int    `json:"desired_count"`
-	CurrentCount  int    `json:"current_count"`
-	Status        string `json:"status"` // "ok", "under-replicated", "over-replicated"
+	ChunkID      string `json:"chunk_id"`
+	DesiredCount int    `json:"desired_count"`
+	CurrentCount int    `json:"current_count"`
+	Status       string `json:"status"` // "ok", "under-replicated", "over-replicated"
 }
 
 // Store is the metadata store interface.
@@ -83,7 +102,13 @@ type Store interface {
 	DeleteObject(ctx context.Context, bucket, key string) error
 	HeadObject(ctx context.Context, bucket, key string) (*Object, error)
 
+	// Whole-object operations. Each is atomic.
+	CommitObject(ctx context.Context, m Manifest) (*CommitResult, error)
+	GetManifest(ctx context.Context, bucket, key string) (*Manifest, error)
+	DeleteManifest(ctx context.Context, bucket, key string) (*Manifest, error)
+
 	// Chunk operations
+	ListChunks(ctx context.Context) ([]Chunk, error)
 	PutChunks(ctx context.Context, chunks []Chunk) error
 	GetChunks(ctx context.Context, bucket, key string) ([]Chunk, error)
 	UpdateChunkNodes(ctx context.Context, chunkID string, nodeIDs []string) error
@@ -241,6 +266,61 @@ func (m *MemoryStore) DeleteObject(ctx context.Context, bucket, key string) erro
 	return nil
 }
 
+func (m *MemoryStore) CommitObject(ctx context.Context, manifest Manifest) (*CommitResult, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	obj := manifest.Object
+	if _, ok := m.buckets[obj.Bucket]; !ok {
+		return nil, fmt.Errorf("bucket %q: %w", obj.Bucket, ErrNotFound)
+	}
+	obj.Version = 1
+	obj.UpdatedAt = time.Now()
+	obj.CreatedAt = obj.UpdatedAt
+	if existing, ok := m.objects[obj.Bucket][obj.Key]; ok {
+		obj.Version = existing.Version + 1
+		obj.CreatedAt = existing.CreatedAt
+	}
+	replaced := m.chunks[obj.Bucket][obj.Key]
+	m.objects[obj.Bucket][obj.Key] = &obj
+	m.chunks[obj.Bucket][obj.Key] = slices.Clone(manifest.Chunks)
+	return &CommitResult{Version: obj.Version, Replaced: replaced}, nil
+}
+
+func (m *MemoryStore) GetManifest(ctx context.Context, bucket, key string) (*Manifest, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	obj, ok := m.objects[bucket][key]
+	if !ok {
+		return nil, fmt.Errorf("object %q in bucket %q: %w", key, bucket, ErrNotFound)
+	}
+	return &Manifest{Object: *obj, Chunks: slices.Clone(m.chunks[bucket][key])}, nil
+}
+
+func (m *MemoryStore) DeleteManifest(ctx context.Context, bucket, key string) (*Manifest, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	obj, ok := m.objects[bucket][key]
+	if !ok {
+		return nil, fmt.Errorf("object %q in bucket %q: %w", key, bucket, ErrNotFound)
+	}
+	deleted := &Manifest{Object: *obj, Chunks: m.chunks[bucket][key]}
+	delete(m.objects[bucket], key)
+	delete(m.chunks[bucket], key)
+	return deleted, nil
+}
+
+func (m *MemoryStore) ListChunks(ctx context.Context) ([]Chunk, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	var result []Chunk
+	for _, objects := range m.chunks {
+		for _, chunks := range objects {
+			result = append(result, chunks...)
+		}
+	}
+	return result, nil
+}
+
 func (m *MemoryStore) PutChunks(ctx context.Context, chunks []Chunk) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -278,7 +358,7 @@ func (m *MemoryStore) UpdateChunkNodes(ctx context.Context, chunkID string, node
 			}
 		}
 	}
-	return fmt.Errorf("chunk %q not found", chunkID)
+	return fmt.Errorf("chunk %q: %w", chunkID, ErrNotFound)
 }
 
 func (m *MemoryStore) GetUnderReplicatedChunks(ctx context.Context, desiredCount int) ([]Chunk, error) {
@@ -344,7 +424,8 @@ func (m *MemoryStore) GetNode(ctx context.Context, id string) (*StorageNode, err
 	if !ok {
 		return nil, fmt.Errorf("node %q not found", id)
 	}
-	return n, nil
+	node := *n // heartbeats update the stored node in place
+	return &node, nil
 }
 
 func (m *MemoryStore) ListNodes(ctx context.Context) ([]StorageNode, error) {
@@ -479,8 +560,136 @@ func (p *PGStore) ListObjects(ctx context.Context, bucket string, prefix string,
 }
 
 func (p *PGStore) DeleteObject(ctx context.Context, bucket, key string) error {
-	_, err := p.db.ExecContext(ctx, `DELETE FROM objects WHERE bucket = $1 AND key = $2`, bucket, key)
+	_, err := p.DeleteManifest(ctx, bucket, key)
 	return err
+}
+
+func (p *PGStore) CommitObject(ctx context.Context, m Manifest) (*CommitResult, error) {
+	tx, err := p.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+
+	obj := m.Object
+	var name string
+	err = tx.QueryRowContext(ctx, `SELECT name FROM buckets WHERE name = $1 FOR KEY SHARE`, obj.Bucket).Scan(&name)
+	if err == sql.ErrNoRows {
+		return nil, fmt.Errorf("bucket %q: %w", obj.Bucket, ErrNotFound)
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	// The upsert locks the object's row, so commits to the same key run one at a time.
+	var result CommitResult
+	err = tx.QueryRowContext(ctx,
+		`INSERT INTO objects (bucket, key, size, content_type, checksum, version, created_at, updated_at)
+		VALUES ($1, $2, $3, $4, $5, 1, now(), now())
+		ON CONFLICT (bucket, key) DO UPDATE SET
+			size = EXCLUDED.size, content_type = EXCLUDED.content_type, checksum = EXCLUDED.checksum,
+			version = objects.version + 1, updated_at = EXCLUDED.updated_at
+		RETURNING version`,
+		obj.Bucket, obj.Key, obj.Size, obj.ContentType, obj.Checksum).Scan(&result.Version)
+	if err != nil {
+		return nil, err
+	}
+	result.Replaced, err = queryChunks(ctx, tx,
+		`DELETE FROM chunks WHERE bucket = $1 AND object_key = $2 RETURNING `+chunkColumns, obj.Bucket, obj.Key)
+	if err != nil {
+		return nil, err
+	}
+	for _, c := range m.Chunks {
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO chunks (id, object_key, bucket, chunk_index, size, checksum, node_ids)
+			VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+			c.ID, obj.Key, obj.Bucket, c.Index, c.Size, c.Checksum, strings.Join(c.NodeIDs, ",")); err != nil {
+			return nil, err
+		}
+	}
+	return &result, tx.Commit()
+}
+
+func (p *PGStore) GetManifest(ctx context.Context, bucket, key string) (*Manifest, error) {
+	// One snapshot for both reads, so object and chunks belong to the same version.
+	tx, err := p.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+
+	m, err := scanManifest(tx.QueryRowContext(ctx,
+		`SELECT `+objectColumns+` FROM objects WHERE bucket = $1 AND key = $2`, bucket, key), bucket, key)
+	if err != nil {
+		return nil, err
+	}
+	m.Chunks, err = queryChunks(ctx, tx,
+		`SELECT `+chunkColumns+` FROM chunks WHERE bucket = $1 AND object_key = $2 ORDER BY chunk_index`, bucket, key)
+	return m, err
+}
+
+func (p *PGStore) DeleteManifest(ctx context.Context, bucket, key string) (*Manifest, error) {
+	tx, err := p.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+
+	m, err := scanManifest(tx.QueryRowContext(ctx,
+		`DELETE FROM objects WHERE bucket = $1 AND key = $2 RETURNING `+objectColumns, bucket, key), bucket, key)
+	if err != nil {
+		return nil, err
+	}
+	m.Chunks, err = queryChunks(ctx, tx,
+		`DELETE FROM chunks WHERE bucket = $1 AND object_key = $2 RETURNING `+chunkColumns, bucket, key)
+	if err != nil {
+		return nil, err
+	}
+	return m, tx.Commit()
+}
+
+const (
+	objectColumns = `bucket, key, size, content_type, checksum, version, created_at, updated_at`
+	chunkColumns  = `id, object_key, bucket, chunk_index, size, checksum, node_ids`
+)
+
+func scanManifest(row *sql.Row, bucket, key string) (*Manifest, error) {
+	var m Manifest
+	o := &m.Object
+	err := row.Scan(&o.Bucket, &o.Key, &o.Size, &o.ContentType, &o.Checksum, &o.Version, &o.CreatedAt, &o.UpdatedAt)
+	if err == sql.ErrNoRows {
+		return nil, fmt.Errorf("object %q in bucket %q: %w", key, bucket, ErrNotFound)
+	}
+	return &m, err
+}
+
+type querier interface {
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+}
+
+func queryChunks(ctx context.Context, q querier, query string, args ...any) ([]Chunk, error) {
+	rows, err := q.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var result []Chunk
+	for rows.Next() {
+		var c Chunk
+		var nodeList string
+		if err := rows.Scan(&c.ID, &c.ObjectKey, &c.Bucket, &c.Index, &c.Size, &c.Checksum, &nodeList); err != nil {
+			return nil, err
+		}
+		if nodeList != "" {
+			c.NodeIDs = strings.Split(nodeList, ",")
+		}
+		result = append(result, c)
+	}
+	return result, rows.Err()
+}
+
+func (p *PGStore) ListChunks(ctx context.Context) ([]Chunk, error) {
+	return queryChunks(ctx, p.db, `SELECT `+chunkColumns+` FROM chunks`)
 }
 
 func (p *PGStore) PutChunks(ctx context.Context, chunks []Chunk) error {
@@ -490,18 +699,11 @@ func (p *PGStore) PutChunks(ctx context.Context, chunks []Chunk) error {
 	}
 	defer tx.Rollback()
 	for _, c := range chunks {
-		nodeList := ""
-		for i, n := range c.NodeIDs {
-			if i > 0 {
-				nodeList += ","
-			}
-			nodeList += n
-		}
 		_, err := tx.ExecContext(ctx,
 			`INSERT INTO chunks (id, object_key, bucket, chunk_index, size, checksum, node_ids)
 			VALUES ($1, $2, $3, $4, $5, $6, $7)
 			ON CONFLICT (id) DO UPDATE SET node_ids = EXCLUDED.node_ids`,
-			c.ID, c.ObjectKey, c.Bucket, c.Index, c.Size, c.Checksum, nodeList)
+			c.ID, c.ObjectKey, c.Bucket, c.Index, c.Size, c.Checksum, strings.Join(c.NodeIDs, ","))
 		if err != nil {
 			return err
 		}
@@ -510,71 +712,28 @@ func (p *PGStore) PutChunks(ctx context.Context, chunks []Chunk) error {
 }
 
 func (p *PGStore) GetChunks(ctx context.Context, bucket, key string) ([]Chunk, error) {
-	rows, err := p.db.QueryContext(ctx,
-		`SELECT id, object_key, bucket, chunk_index, size, checksum, node_ids
-		FROM chunks WHERE bucket = $1 AND object_key = $2 ORDER BY chunk_index`, bucket, key)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var result []Chunk
-	for rows.Next() {
-		var c Chunk
-		var nodeList string
-		if err := rows.Scan(&c.ID, &c.ObjectKey, &c.Bucket, &c.Index, &c.Size, &c.Checksum, &nodeList); err != nil {
-			return nil, err
-		}
-		if nodeList != "" {
-			for _, part := range splitString(nodeList, ",") {
-				if part != "" {
-					c.NodeIDs = append(c.NodeIDs, part)
-				}
-			}
-		}
-		result = append(result, c)
-	}
-	return result, rows.Err()
+	return queryChunks(ctx, p.db,
+		`SELECT `+chunkColumns+` FROM chunks WHERE bucket = $1 AND object_key = $2 ORDER BY chunk_index`, bucket, key)
 }
 
 func (p *PGStore) UpdateChunkNodes(ctx context.Context, chunkID string, nodeIDs []string) error {
-	nodeList := ""
-	for i, n := range nodeIDs {
-		if i > 0 {
-			nodeList += ","
-		}
-		nodeList += n
+	res, err := p.db.ExecContext(ctx, `UPDATE chunks SET node_ids = $1 WHERE id = $2`, strings.Join(nodeIDs, ","), chunkID)
+	if err != nil {
+		return err
 	}
-	_, err := p.db.ExecContext(ctx, `UPDATE chunks SET node_ids = $1 WHERE id = $2`, nodeList, chunkID)
-	return err
+	if n, _ := res.RowsAffected(); n == 0 {
+		return fmt.Errorf("chunk %q: %w", chunkID, ErrNotFound)
+	}
+	return nil
 }
 
 func (p *PGStore) GetUnderReplicatedChunks(ctx context.Context, desiredCount int) ([]Chunk, error) {
-	// This is a simplified query - in production you'd want something more sophisticated
-	rows, err := p.db.QueryContext(ctx,
-		`SELECT id, object_key, bucket, chunk_index, size, checksum, node_ids FROM chunks`)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var result []Chunk
-	for rows.Next() {
-		var c Chunk
-		var nodeList string
-		if err := rows.Scan(&c.ID, &c.ObjectKey, &c.Bucket, &c.Index, &c.Size, &c.Checksum, &nodeList); err != nil {
-			return nil, err
-		}
-		if nodeList != "" {
-			for _, part := range splitString(nodeList, ",") {
-				if part != "" {
-					c.NodeIDs = append(c.NodeIDs, part)
-				}
-			}
-		}
-		if len(c.NodeIDs) < desiredCount {
-			result = append(result, c)
-		}
-	}
-	return result, rows.Err()
+	// Only copies on active nodes count.
+	return queryChunks(ctx, p.db,
+		`SELECT `+chunkColumns+` FROM chunks WHERE (
+			SELECT count(*) FROM storage_nodes n
+			WHERE n.status = 'active' AND n.id = ANY(string_to_array(chunks.node_ids, ','))
+		) < $1`, desiredCount)
 }
 
 func (p *PGStore) RegisterNode(ctx context.Context, node StorageNode) error {
@@ -587,10 +746,22 @@ func (p *PGStore) RegisterNode(ctx context.Context, node StorageNode) error {
 }
 
 func (p *PGStore) UpdateNode(ctx context.Context, node StorageNode) error {
-	_, err := p.db.ExecContext(ctx,
-		`UPDATE storage_nodes SET status = $1, last_seen = $2, total_bytes = $3, used_bytes = $4, chunk_count = $5 WHERE id = $6`,
-		node.Status, time.Now(), node.TotalBytes, node.UsedBytes, node.ChunkCount, node.ID)
-	return err
+	if node.LastSeen.IsZero() {
+		node.LastSeen = time.Now()
+	}
+	res, err := p.db.ExecContext(ctx,
+		`UPDATE storage_nodes SET
+			address = COALESCE(NULLIF($1, ''), address), status = COALESCE(NULLIF($2, ''), status),
+			last_seen = $3, total_bytes = $4, used_bytes = $5, chunk_count = $6
+		WHERE id = $7`,
+		node.Address, node.Status, node.LastSeen, node.TotalBytes, node.UsedBytes, node.ChunkCount, node.ID)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return fmt.Errorf("node %q: %w", node.ID, ErrNotFound)
+	}
+	return nil
 }
 
 func (p *PGStore) GetNode(ctx context.Context, id string) (*StorageNode, error) {
@@ -644,20 +815,4 @@ func (p *PGStore) GetActiveNodes(ctx context.Context) ([]StorageNode, error) {
 func ComputeChecksum(data []byte) string {
 	h := sha256.Sum256(data)
 	return hex.EncodeToString(h[:])
-}
-
-func splitString(s string, sep string) []string {
-	if s == "" {
-		return nil
-	}
-	var result []string
-	start := 0
-	for i := 0; i < len(s); i++ {
-		if string(s[i]) == sep {
-			result = append(result, s[start:i])
-			start = i + 1
-		}
-	}
-	result = append(result, s[start:])
-	return result
 }

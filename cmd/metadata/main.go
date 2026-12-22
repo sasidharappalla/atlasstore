@@ -4,7 +4,7 @@ package main
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -13,6 +13,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	_ "github.com/lib/pq"
 
 	"github.com/atlasstore/atlasstore/internal/httpapi"
 	md "github.com/atlasstore/atlasstore/internal/metadata"
@@ -228,21 +230,38 @@ func main() {
 
 	// Chunk metadata endpoints
 	mux.HandleFunc("/chunks", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			httpapi.WriteError(w, http.StatusMethodNotAllowed, "method not allowed")
+			return
+		}
+		chunks, err := store.ListChunks(r.Context())
+		respond(w, chunks, err)
+	})
+
+	// Object versions: one object and its chunks, read and written atomically
+	mux.HandleFunc("/manifests", func(w http.ResponseWriter, r *http.Request) {
 		ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 		defer cancel()
+		bucket, key := r.URL.Query().Get("bucket"), r.URL.Query().Get("key")
 
 		switch r.Method {
-		case http.MethodPost:
-			var chunks []md.Chunk
-			if err := httpapi.ReadJSON(r, &chunks); err != nil {
+		case http.MethodPut:
+			mc.Counter("objects_put_total").Add(1)
+			var manifest md.Manifest
+			if err := httpapi.ReadJSON(r, &manifest); err != nil {
 				httpapi.WriteError(w, http.StatusBadRequest, "invalid body")
 				return
 			}
-			if err := store.PutChunks(ctx, chunks); err != nil {
-				httpapi.WriteError(w, http.StatusInternalServerError, err.Error())
-				return
-			}
-			httpapi.WriteJSON(w, http.StatusCreated, map[string]int{"stored": len(chunks)})
+			result, err := store.CommitObject(ctx, manifest)
+			respond(w, result, err)
+		case http.MethodGet:
+			mc.Counter("objects_get_total").Add(1)
+			manifest, err := store.GetManifest(ctx, bucket, key)
+			respond(w, manifest, err)
+		case http.MethodDelete:
+			mc.Counter("objects_delete_total").Add(1)
+			manifest, err := store.DeleteManifest(ctx, bucket, key)
+			respond(w, manifest, err)
 		default:
 			httpapi.WriteError(w, http.StatusMethodNotAllowed, "method not allowed")
 		}
@@ -261,11 +280,7 @@ func main() {
 			httpapi.WriteError(w, http.StatusBadRequest, "invalid body")
 			return
 		}
-		if err := store.UpdateChunkNodes(ctx, update.ChunkID, update.NodeIDs); err != nil {
-			httpapi.WriteError(w, http.StatusNotFound, err.Error())
-			return
-		}
-		httpapi.WriteJSON(w, http.StatusOK, update)
+		respond(w, update, store.UpdateChunkNodes(ctx, update.ChunkID, update.NodeIDs))
 	})
 
 	mux.HandleFunc("/chunks/under-replicated", func(w http.ResponseWriter, r *http.Request) {
@@ -329,6 +344,18 @@ func main() {
 	srv.Shutdown(ctx)
 }
 
+// respond writes data, or the error with a matching status.
+func respond(w http.ResponseWriter, data any, err error) {
+	switch {
+	case errors.Is(err, md.ErrNotFound):
+		httpapi.WriteError(w, http.StatusNotFound, err.Error())
+	case err != nil:
+		httpapi.WriteError(w, http.StatusInternalServerError, err.Error())
+	default:
+		httpapi.WriteJSON(w, http.StatusOK, data)
+	}
+}
+
 func handleObjectRoutes(w http.ResponseWriter, r *http.Request, ctx context.Context, store md.Store, mc *metrics.Collector, bucket string, keyParts []string) {
 	if keyParts == nil || len(keyParts) == 0 {
 		// List objects
@@ -360,17 +387,6 @@ func handleObjectRoutes(w http.ResponseWriter, r *http.Request, ctx context.Cont
 				return
 			}
 			httpapi.WriteJSON(w, http.StatusOK, chunks)
-		case http.MethodPost:
-			var chunks []md.Chunk
-			if err := json.NewDecoder(r.Body).Decode(&chunks); err != nil {
-				httpapi.WriteError(w, http.StatusBadRequest, "invalid body")
-				return
-			}
-			if err := store.PutChunks(ctx, chunks); err != nil {
-				httpapi.WriteError(w, http.StatusInternalServerError, err.Error())
-				return
-			}
-			httpapi.WriteJSON(w, http.StatusCreated, map[string]int{"stored": len(chunks)})
 		default:
 			httpapi.WriteError(w, http.StatusMethodNotAllowed, "method not allowed")
 		}
@@ -399,29 +415,6 @@ func handleObjectRoutes(w http.ResponseWriter, r *http.Request, ctx context.Cont
 		w.Header().Set("X-Object-Version", fmt.Sprintf("%d", obj.Version))
 		w.Header().Set("X-Object-Checksum", obj.Checksum)
 		w.WriteHeader(http.StatusOK)
-
-	case http.MethodPut:
-		mc.Counter("objects_put_total").Add(1)
-		var obj md.Object
-		if err := httpapi.ReadJSON(r, &obj); err != nil {
-			httpapi.WriteError(w, http.StatusBadRequest, "invalid body")
-			return
-		}
-		obj.Bucket = bucket
-		obj.Key = key
-		if err := store.PutObject(ctx, obj); err != nil {
-			httpapi.WriteError(w, http.StatusInternalServerError, err.Error())
-			return
-		}
-		httpapi.WriteJSON(w, http.StatusOK, obj)
-
-	case http.MethodDelete:
-		mc.Counter("objects_delete_total").Add(1)
-		if err := store.DeleteObject(ctx, bucket, key); err != nil {
-			httpapi.WriteError(w, http.StatusNotFound, err.Error())
-			return
-		}
-		httpapi.WriteJSON(w, http.StatusOK, map[string]string{"deleted": key})
 
 	default:
 		httpapi.WriteError(w, http.StatusMethodNotAllowed, "method not allowed")

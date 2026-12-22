@@ -30,6 +30,7 @@ func main() {
 	nodeID := envOr("NODE_ID", "node-1")
 	dataDir := envOr("DATA_DIR", "/tmp/atlasstore/"+nodeID)
 	metadataAddr := envOr("METADATA_ADDR", "http://localhost:8081")
+	advertiseAddr := envOr("ADVERTISE_ADDR", "localhost:"+port) // where other services reach this node
 
 	cs, err := storage.NewChunkStore(dataDir)
 	if err != nil {
@@ -173,16 +174,16 @@ func main() {
 	)
 
 	srv := &http.Server{
-		Addr:              ":" + port,
-		Handler:           handler,
-		ReadTimeout:       30 * time.Second,
-		WriteTimeout:      3 * time.Minute,
-		IdleTimeout:       120 * time.Second,
-		MaxHeaderBytes:    1 << 20,
+		Addr:           ":" + port,
+		Handler:        handler,
+		ReadTimeout:    30 * time.Second,
+		WriteTimeout:   3 * time.Minute,
+		IdleTimeout:    120 * time.Second,
+		MaxHeaderBytes: 1 << 20,
 	}
 
 	// Start heartbeat to metadata service
-	go heartbeatLoop(logger, metadataAddr, nodeID, port, cs)
+	go heartbeatLoop(logger, metadataAddr, nodeID, advertiseAddr, cs)
 
 	go func() {
 		logger.Info("storage node starting", "port", port, "node_id", nodeID, "data_dir", dataDir)
@@ -232,17 +233,17 @@ func handleVerify(w http.ResponseWriter, r *http.Request, cs *storage.ChunkStore
 	})
 }
 
-func heartbeatLoop(logger *slog.Logger, metadataAddr, nodeID, port string, cs *storage.ChunkStore) {
+func heartbeatLoop(logger *slog.Logger, metadataAddr, nodeID, advertiseAddr string, cs *storage.ChunkStore) {
 	ticker := time.NewTicker(5 * time.Second)
 	defer ticker.Stop()
 
 	client := &http.Client{Timeout: 5 * time.Second}
 
-	for range ticker.C {
+	for ; ; <-ticker.C {
 		stats := cs.Stats()
 		payload := map[string]any{
 			"id":          nodeID,
-			"address":     fmt.Sprintf("localhost:%s", port),
+			"address":     advertiseAddr,
 			"used_bytes":  stats["used_bytes"],
 			"chunk_count": stats["chunk_count"],
 		}
