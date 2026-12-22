@@ -1,0 +1,47 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_PASSWORD: test
+          POSTGRES_DB: atlas
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 2s
+          --health-timeout 3s --health-retries 15
+        ports: ["5432:5432"]
+    env:
+      TEST_DATABASE_URL: postgres://postgres:test@localhost:5432/atlas?sslmode=disable
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: stable
+      - name: Check formatting
+        run: test -z "$(gofmt -l .)"
+      - run: go vet ./...
+      - run: psql "$TEST_DATABASE_URL" -q -f deploy/schema.sql
+      - run: go test -race -count=1 ./...
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: stable
+      - run: docker compose -f deploy/docker-compose.yml up --build -d
+      - name: Wait for four storage nodes
+        run: timeout 60 sh -c 'until [ "$(curl -s localhost:8081/nodes/active | grep -o "\"id\"" | wc -l)" = 4 ]; do sleep 1; done'
+      - name: Upload and verify objects
+        run: go run ./cmd/bench -objects 20 -size 5000000 -concurrency 4
+      - if: failure()
+        run: docker compose -f deploy/docker-compose.yml logs --tail 50

@@ -34,6 +34,7 @@ run-local:
 	@NODE_ID=node-1 STORAGE_PORT=8082 DATA_DIR=/tmp/atlasstore/node-1 go run ./cmd/storage-node &
 	@NODE_ID=node-2 STORAGE_PORT=8092 DATA_DIR=/tmp/atlasstore/node-2 go run ./cmd/storage-node &
 	@NODE_ID=node-3 STORAGE_PORT=8093 DATA_DIR=/tmp/atlasstore/node-3 go run ./cmd/storage-node &
+	@NODE_ID=node-4 STORAGE_PORT=8094 DATA_DIR=/tmp/atlasstore/node-4 go run ./cmd/storage-node &
 	@sleep 1
 	@echo "Starting gateway..."
 	@GATEWAY_PORT=8080 go run ./cmd/gateway &
@@ -44,18 +45,18 @@ run-local:
 
 # Docker compose
 docker-up:
-	cd deploy && docker-compose up --build -d
+	cd deploy && docker compose up --build -d
 
 docker-down:
-	cd deploy && docker-compose down -v
+	cd deploy && docker compose down -v
 
 # Lint
 lint:
 	golangci-lint run ./...
 
-# Run benchmark script
+# Benchmark a running cluster
 bench:
-	./scripts/benchmark.sh
+	go run ./cmd/bench
 
 # Run race detection tests
 race:

@@ -143,12 +143,16 @@ GET /metrics/prometheus
 | `/buckets` | GET, POST | List/create buckets |
 | `/buckets/{name}` | GET, DELETE | Get/delete bucket |
 | `/buckets/{bucket}/objects` | GET | List objects |
-| `/buckets/{bucket}/objects/{key}` | GET, PUT, HEAD, DELETE | Object CRUD |
-| `/buckets/{bucket}/objects/{key}/chunks` | GET, POST | Chunk metadata |
+| `/buckets/{bucket}/objects/{key}` | GET, HEAD | Object metadata |
+| `/buckets/{bucket}/objects/{key}/chunks` | GET | List an object's chunks |
+| `/manifests` | PUT | Commit an object version and its chunks atomically |
+| `/manifests?bucket=&key=` | GET, DELETE | Read or delete an object with its chunks |
 | `/nodes` | GET, POST | List/register nodes |
 | `/nodes/{id}` | GET, PUT | Get/update node |
 | `/nodes/{id}/heartbeat` | POST | Node heartbeat |
 | `/nodes/active` | GET | List active nodes |
+| `/chunks` | GET | List all chunks |
+| `/chunks/nodes` | PUT | Update which nodes hold a chunk |
 | `/chunks/under-replicated` | GET | Find under-replicated chunks |
 
 ### Storage Node (:8082)

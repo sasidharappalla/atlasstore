@@ -1,5 +1,3 @@
-version: "3.8"
-
 services:
   postgres:
     image: postgres:16-alpine
@@ -7,8 +5,6 @@ services:
       POSTGRES_DB: atlasstore
       POSTGRES_USER: atlas
       POSTGRES_PASSWORD: atlaspass
-    ports:
-      - "5432:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
       - ./schema.sql:/docker-entrypoint-initdb.d/schema.sql
@@ -47,6 +43,7 @@ services:
     environment:
       STORAGE_PORT: "8082"
       NODE_ID: "node-1"
+      ADVERTISE_ADDR: "storage-node-1:8082"
       DATA_DIR: "/data"
       METADATA_ADDR: "http://metadata:8081"
     ports:
@@ -66,6 +63,7 @@ services:
     environment:
       STORAGE_PORT: "8082"
       NODE_ID: "node-2"
+      ADVERTISE_ADDR: "storage-node-2:8082"
       DATA_DIR: "/data"
       METADATA_ADDR: "http://metadata:8081"
     ports:
@@ -85,12 +83,33 @@ services:
     environment:
       STORAGE_PORT: "8082"
       NODE_ID: "node-3"
+      ADVERTISE_ADDR: "storage-node-3:8082"
       DATA_DIR: "/data"
       METADATA_ADDR: "http://metadata:8081"
     ports:
       - "8093:8082"
     volumes:
       - storage3:/data
+    depends_on:
+      metadata:
+        condition: service_healthy
+
+  storage-node-4:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+      args:
+        SERVICE: storage-node
+    environment:
+      STORAGE_PORT: "8082"
+      NODE_ID: "node-4"
+      ADVERTISE_ADDR: "storage-node-4:8082"
+      DATA_DIR: "/data"
+      METADATA_ADDR: "http://metadata:8081"
+    ports:
+      - "8094:8082"
+    volumes:
+      - storage4:/data
     depends_on:
       metadata:
         condition: service_healthy
@@ -131,3 +150,4 @@ volumes:
   storage1:
   storage2:
   storage3:
+  storage4:

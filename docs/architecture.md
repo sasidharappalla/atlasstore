@@ -1,159 +1,68 @@
-# AtlasStore Architecture
+# AtlasStore architecture
 
-## Overview
+This document covers how AtlasStore writes, reads, and repairs data, what it guarantees, and what it gives up in return.
 
-AtlasStore is a distributed object-storage platform built in Go. It demonstrates large-system thinking and backend engineering depth through chunked uploads, replicated metadata, checksum validation, and fault-tolerant storage across multiple nodes.
+## Data model
 
-## System Architecture
+An object version is a **manifest**: the object's metadata plus an ordered list of chunks. Each chunk has a random ID, a SHA-256 checksum, and a list of the nodes that hold a copy.
 
-```
-                          ┌─────────────┐
-                          │   Client    │
-                          └──────┬──────┘
-                                 │
-                          ┌──────▼──────┐
-                          │  API Gateway │ (:8080)
-                          │  - Auth      │
-                          │  - Rate Limit│
-                          │  - Signed URL│
-                          └──────┬──────┘
-                                 │
-                    ┌────────────┼────────────┐
-                    │            │            │
-             ┌──────▼──────┐    │     ┌──────▼──────┐
-             │  Metadata   │    │     │   Worker    │ (:8083)
-             │  Service    │    │     │  - Repair   │
-             │  (:8081)    │    │     │  - Verify   │
-             │  - Buckets  │    │     │  - Replicate│
-             │  - Objects  │    │     └─────────────┘
-             │  - Chunks   │    │
-             │  - Nodes    │    │
-             └──────┬──────┘    │
-                    │           │
-                    │    ┌──────┼──────┬──────────┐
-                    │    │      │      │          │
-               ┌────▼────▼┐ ┌──▼───┐ ┌▼────────┐
-               │ Storage  │ │Storage│ │Storage  │
-               │ Node 1   │ │Node 2│ │Node 3   │
-               │ (:8082)  │ │(:8092│ │(:8093)  │
-               └──────────┘ └──────┘ └─────────┘
-                    │           │          │
-               ┌────▼───┐ ┌────▼───┐ ┌────▼───┐
-               │  Disk  │ │  Disk  │ │  Disk  │
-               └────────┘ └────────┘ └────────┘
-```
+Chunk IDs are random and never reused. Overwriting an object therefore writes new chunks beside the old ones, and no running read can see them change.
 
-## Components
+## Write path
 
-### API Gateway (cmd/gateway)
-- Client-facing entry point
-- Bearer token authentication
-- Per-IP rate limiting (token bucket algorithm)
-- Signed URL generation and validation (HMAC-SHA256)
-- Request routing to internal services
-- Concurrent chunk upload/download with context cancellation
-- Audit logging for sensitive operations
+1. The gateway asks the metadata service for the active nodes. With fewer than two, it refuses the write.
+2. It reads the body 4 MB at a time and sends each chunk to three nodes in parallel.
+3. A storage node writes the chunk to a temporary file, syncs it, renames it into place, and syncs the directory. Only then does it reply.
+4. If fewer than two nodes stored a chunk, the upload fails with `503` and its chunks are deleted.
+5. After the last chunk, the gateway commits the manifest in one transaction. This is the moment the new version exists.
+6. The chunks of the replaced version are deleted in the background.
 
-### Metadata Service (cmd/metadata)
-- Manages bucket, object, chunk, and node metadata
-- Supports PostgreSQL (production) and in-memory (development) backends
-- Object versioning (auto-incrementing)
-- Chunk placement tracking (which chunks live on which nodes)
-- Node registration and heartbeat processing
-- Under-replication detection queries
+**If the commit times out,** the gateway can't know whether it was applied. It keeps the new chunks, because leaking a few is better than deleting data that may be live.
 
-### Storage Nodes (cmd/storage-node)
-- Store raw chunk data on local disk
-- 2-level directory hashing for chunk file organization
-- Atomic writes via temp-file-then-rename
-- SHA-256 checksum computation and verification
-- Periodic heartbeats to metadata service
-- Internal APIs for put/get/delete/verify/list operations
+**If the client disconnects,** the body ends without a clean end-of-stream. The gateway treats that as a failure and never as a shorter file.
 
-### Replication Worker (cmd/worker)
+## Read path
 
-> **Status:** work in progress. The worker uses its own in-memory store and is not connected to the metadata service yet, so the repair loop and heartbeat monitoring below do not act on a running cluster.
+The gateway reads the manifest in one snapshot, then streams chunks in order while fetching up to a few ahead. For each chunk it tries nodes that are believed to be up first, checks the checksum, and moves to the next copy on any error or mismatch.
 
-- Background job processing with bounded worker pool
-- Repair loop: periodically scans for under-replicated chunks
-- Heartbeat monitoring: marks nodes as suspect/dead based on timeout
-- Job types: replicate, repair, verify, cleanup
-- Exponential backoff retry with idempotency keys
-- Per-job timeout via context cancellation
+If every copy of a chunk fails after the response has started, the gateway drops the connection. The client sees a short body instead of wrong data.
 
-## Data Flow
+## Failure detection and repair
 
-### Upload Flow
-1. Client sends PUT to gateway with file data
-2. Gateway authenticates request
-3. Gateway queries metadata service for active storage nodes
-4. Gateway splits file into 4MB chunks
-5. For each chunk, gateway concurrently uploads to N storage nodes (default 3)
-6. Each storage node computes SHA-256 and stores to disk atomically
-7. Gateway commits object metadata, recording only the nodes that stored each chunk
-8. Gateway stores chunk metadata (chunk ID, node IDs, checksums)
+- Storage nodes send a heartbeat every 5 seconds. After 15 seconds of silence the worker marks a node **suspect**, and after 30 seconds **dead**. Only **active** nodes count as holding a live copy.
+- Every 30 seconds the worker asks for chunks with fewer than three live copies. For each one it copies from a live node to a node without a copy, and then updates the chunk's node list.
+- The receiving node checks the checksum before accepting a copy, so a damaged copy can't spread.
+- A node that is down stays in the chunk's node list. If it comes back, its copies count again.
+- At most one repair per chunk runs at a time. A failed repair is retried by the next scan with fresh metadata.
 
-### Download Flow
-1. Client sends GET to gateway
-2. Gateway validates auth (bearer token or signed URL)
-3. Gateway queries metadata for object info and chunk locations
-4. Gateway concurrently downloads chunks from storage nodes
-5. Each chunk is verified against its stored SHA-256 checksum
-6. If a node fails, gateway automatically tries the next replica
-7. Chunks are reassembled in order and streamed to client
+**Scrubbing.** Every hour (`SCRUB_INTERVAL`), the worker asks each node to re-read its copies and compare checksums. Damaged or missing copies are dropped from the node list, and the repair loop replaces them. If every copy is bad, the worker logs an error and changes nothing.
 
-### Failure Recovery Flow (planned)
+## Guarantees
 
-Reads already fail over to another replica (see Download Flow). Automatic repair is designed to work as follows, but is not working end to end yet:
+| Event | Outcome |
+|---|---|
+| One node lost | No data loss. Reads and writes continue |
+| Two nodes lost at once | An acknowledged write that reached only two nodes can be lost. Data with three copies survives |
+| Power loss after a write is acknowledged | The data is on disk on at least two nodes |
+| Upload fails or the client disconnects | The previous version is unchanged |
+| Two uploads to the same key at once | One wins completely. Versions never mix |
+| A copy is corrupted on disk | Reads use another copy, and the scrub replaces it |
+| Metadata service down | Reads and writes fail until it returns. With PostgreSQL, no data is lost |
 
-1. Storage node stops sending heartbeats
-2. Worker marks node as "suspect" after heartbeat timeout
-3. Worker marks node as "dead" after 2x timeout
-4. Repair loop detects under-replicated chunks
-5. Worker submits repair jobs to job queue
-6. Repair handler finds a healthy source node and target node
-7. Chunk data is copied from source to target
-8. Chunk metadata updated with new node list
+## Trade-offs
 
-## Design Tradeoffs
+**Two of three copies before acknowledging.** Waiting for all three would make one slow or dead node block every write. Waiting for one would risk losing acknowledged data. The missing third copy is added by the repair loop.
 
-### Consistency vs Availability
-- **Choice**: Metadata commits are synchronous (strong consistency for metadata)
-- **Tradeoff**: Chunk replication allows eventual consistency for data placement
-- **Rationale**: Object existence must be accurate; replica placement can converge
+**Sync on every chunk.** This costs upload throughput, but without it a power cut could lose data that a client was told is safe.
 
-### Sync vs Async Replication
-- **Choice**: Initial upload is synchronous to N nodes; repair is async
-- **Tradeoff**: Upload latency scales with replica count
-- **Rationale**: Writes the replicas up front; background repair is planned to replace any that are lost
+**Repair starts at 15 seconds.** A short network problem can cause some unneeded copying. Waiting longer would leave data exposed for longer.
 
-### Chunk Size (4MB default)
-- **Tradeoff**: Smaller chunks = more metadata overhead, better parallelism; larger chunks = less overhead, worse granularity
-- **Rationale**: 4MB balances network round-trips against metadata cost for typical file sizes
+**A central metadata service.** It makes atomic versions simple, at the price of a single point of failure.
 
-### Worker Pool vs Unbounded Goroutines
-- **Choice**: Fixed-size worker pool with bounded channel queue
-- **Tradeoff**: May delay processing under burst load
-- **Rationale**: Prevents goroutine explosion; predictable resource usage
-
-### Retry Strategy
-- **Choice**: Exponential backoff with max attempts and idempotency keys
-- **Tradeoff**: Failed jobs may take longer to complete
-- **Rationale**: Prevents thundering herd; idempotency prevents duplicate work
+**4 MB chunks.** Smaller chunks spread load better but need more metadata. Larger ones hold more memory per request.
 
 ## Security
 
-- **Token Authentication**: Bearer tokens with scoped permissions (read/write/admin)
-- **Signed URLs**: HMAC-SHA256 signed, time-limited download/upload links
-- **Rate Limiting**: Per-IP token bucket rate limiter
-- **Audit Logging**: Records all sensitive operations (uploads, deletes, signed URL generation)
-- **Checksum Validation**: SHA-256 on write, verified on read and replication
-- **Request Timeouts**: Per-request context deadlines prevent slow operations from hanging
-
-## Testing Strategy
-
-- **Unit Tests**: Individual package tests with `testing` and `httptest`
-- **Integration Tests**: Full request path tests with in-memory backends
-- **Concurrency Tests**: Race condition testing with `-race` flag
-- **Failure Injection**: Stop a storage node to verify that reads fail over to another replica
-- **Benchmark Scripts**: Concurrent upload/download with p50/p95 measurements
+- Every request needs a bearer token or a valid signed URL. A signature covers the method, bucket, object, and expiry time, so a download link can't be used to delete the object or read another.
+- Requests are rate limited per IP address, and uploads, deletes, and signed URLs are recorded in an audit log.
+- The development token and signing secret are defaults. Set `SIGNING_SECRET` before exposing the gateway.
