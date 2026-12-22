@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 )
@@ -21,6 +22,8 @@ type ChunkStore struct {
 	usedBytes  atomic.Int64
 	chunkCount atomic.Int64
 }
+
+const tmpSuffix = ".tmp" // files still being written
 
 // NewChunkStore creates a chunk store rooted at baseDir.
 func NewChunkStore(baseDir string) (*ChunkStore, error) {
@@ -38,6 +41,10 @@ func (cs *ChunkStore) scanExisting() {
 	var count int64
 	filepath.Walk(cs.baseDir, func(path string, info os.FileInfo, err error) error {
 		if err != nil || info.IsDir() {
+			return nil
+		}
+		if strings.HasSuffix(path, tmpSuffix) {
+			os.Remove(path) // left by a write that never finished
 			return nil
 		}
 		total += info.Size()
@@ -67,6 +74,7 @@ func (cs *ChunkStore) Put(ctx context.Context, chunkID string, data []byte) (str
 
 	path := cs.chunkPath(chunkID)
 	dir := filepath.Dir(path)
+	_, dirErr := os.Stat(dir)
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		return "", fmt.Errorf("create chunk dir: %w", err)
 	}
@@ -75,20 +83,55 @@ func (cs *ChunkStore) Put(ctx context.Context, chunkID string, data []byte) (str
 	h := sha256.Sum256(data)
 	checksum := hex.EncodeToString(h[:])
 
-	// Write to temp file first, then rename (atomic)
-	tmpPath := path + ".tmp"
-	if err := os.WriteFile(tmpPath, data, 0644); err != nil {
+	// Write and sync a temp file, then rename it into place and sync the directory.
+	// Once Put returns, the chunk survives a crash or power loss.
+	tmp, err := os.CreateTemp(dir, "*"+tmpSuffix)
+	if err != nil {
 		return "", fmt.Errorf("write chunk: %w", err)
 	}
-	if err := os.Rename(tmpPath, path); err != nil {
-		os.Remove(tmpPath)
+	defer os.Remove(tmp.Name()) // does nothing after the rename
+	_, err = tmp.Write(data)
+	if err == nil {
+		err = tmp.Sync()
+	}
+	if closeErr := tmp.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return "", fmt.Errorf("write chunk: %w", err)
+	}
+
+	previous, statErr := os.Stat(path)
+	if err := os.Rename(tmp.Name(), path); err != nil {
 		return "", fmt.Errorf("rename chunk: %w", err)
+	}
+	toSync := []string{dir}
+	if dirErr != nil { // the directories are new, so their parents changed too
+		toSync = append(toSync, filepath.Dir(dir), cs.baseDir)
+	}
+	for _, d := range toSync {
+		if err := syncDir(d); err != nil {
+			return "", fmt.Errorf("sync chunk dir: %w", err)
+		}
 	}
 
 	cs.usedBytes.Add(int64(len(data)))
-	cs.chunkCount.Add(1)
+	if statErr == nil {
+		cs.usedBytes.Add(-previous.Size())
+	} else {
+		cs.chunkCount.Add(1)
+	}
 
 	return checksum, nil
+}
+
+func syncDir(dir string) error {
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	return d.Sync()
 }
 
 // Get reads a chunk from disk.
@@ -189,7 +232,7 @@ func (cs *ChunkStore) Has(ctx context.Context, chunkID string) bool {
 func (cs *ChunkStore) ListChunks(ctx context.Context) ([]string, error) {
 	var chunks []string
 	err := filepath.Walk(cs.baseDir, func(path string, info os.FileInfo, err error) error {
-		if err != nil || info.IsDir() {
+		if err != nil || info.IsDir() || strings.HasSuffix(path, tmpSuffix) {
 			return nil
 		}
 		// The chunk ID is the filename
